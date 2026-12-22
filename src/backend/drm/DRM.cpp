@@ -934,6 +934,17 @@ bool Aquamarine::CDRMBackend::initMgpu() {
     if (!rendererRequired)
         return true;
 
+    // A secondary that can't render, such as a virtual or USB display whose render node has no EGL driver,
+    // can still show the primary's buffers like evdi does. Failing every commit would leave it black.
+    auto scanOutPrimaryBuffers = [this](std::string_view missing) {
+        backend->log(AQ_LOG_WARNING, std::format("drm: initMgpu: no {} for secondary {}, scanning out the primary's buffers instead", missing, gpu->path));
+        rendererRequired = false;
+        displayOnly      = true;
+        rendererState.renderer.reset();
+        rendererState.allocator.reset();
+        return true;
+    };
+
     SP<CGBMAllocator> newAllocator;
     if (primary || backend->primaryAllocator->type() != AQ_ALLOCATOR_TYPE_GBM) {
         newAllocator            = CGBMAllocator::create(backend->reopenDRMNode(gpu->fd), backend);
@@ -944,6 +955,9 @@ bool Aquamarine::CDRMBackend::initMgpu() {
     }
 
     if (!rendererState.allocator) {
+        if (primary)
+            return scanOutPrimaryBuffers("allocator");
+
         backend->log(AQ_LOG_ERROR, "drm: initMgpu: no allocator");
         return false;
     }
@@ -959,8 +973,7 @@ bool Aquamarine::CDRMBackend::initMgpu() {
             return true;
         }
 
-        backend->log(AQ_LOG_ERROR, "drm: initMgpu: no renderer");
-        return false;
+        return scanOutPrimaryBuffers("renderer");
     }
 
     rendererState.renderer->self = rendererState.renderer;
@@ -1214,6 +1227,7 @@ bool Aquamarine::CDRMBackend::registerGPU(SP<CSessionDevice> gpu_, SP<CDRMBacken
     if (driver == AQ_BACKEND_GPU_DRIVER_EVDI) {
         // DisplayLink/evdi exposes KMS without a usable EGL renderer. Keep primary so its output swapchain stays LINEAR.
         rendererRequired = false;
+        displayOnly      = true;
     }
 
     backend->log(AQ_LOG_DEBUG,
@@ -2563,15 +2577,16 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
     data.cursorVisible = cursorVisible;
 
     SP<CDRMFB> drmFB;
-    if (backend->shouldBlit()) {
-        if (!backend->rendererState.renderer) {
-            backend->log(AQ_LOG_DEBUG, "drm: No renderer attached to backend when required for asynchronous blitting, initializing");
-            if (!backend->initMgpu() || !backend->rendererState.renderer || !backend->rendererState.allocator) {
-                backend->log(AQ_LOG_ERROR, "drm: Failed to initialize renderer backend for asynchronous blitting");
-                return false;
-            }
+    if (backend->shouldBlit() && !backend->rendererState.renderer) {
+        backend->log(AQ_LOG_DEBUG, "drm: No renderer attached to backend when required for asynchronous blitting, initializing");
+        // a secondary that can't render turns display-only here, and stops blitting
+        if (!backend->initMgpu() || (backend->shouldBlit() && (!backend->rendererState.renderer || !backend->rendererState.allocator))) {
+            backend->log(AQ_LOG_ERROR, "drm: Failed to initialize renderer backend for asynchronous blitting");
+            return false;
         }
+    }
 
+    if (backend->shouldBlit()) {
         if (!mgpu.swapchain)
             mgpu.swapchain = CSwapchain::create(backend->rendererState.allocator, backend.lock());
 
@@ -2632,13 +2647,13 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
         data.outputState.explicitInFence = mgpuFence.get();
 
         drmFB = CDRMFB::create(NEW_BUFFER, backend, nullptr);
-    } else if (backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI && (backend->cpuCopyFallback || !planeTakesBuffer(connector->crtc->primary, STATE.buffer))) {
+    } else if (backend->displayOnly && (backend->cpuCopyFallback || !planeTakesBuffer(connector->crtc->primary, STATE.buffer))) {
         requiresSync = true;
         return false;
     } else
         drmFB = CDRMFB::create(STATE.buffer, backend, nullptr);
 
-    if (!drmFB && backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI) {
+    if (!drmFB && backend->displayOnly) {
         requiresSync = true;
         return false;
     }
@@ -2749,8 +2764,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
         return false;
     }
 
-    if ((COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) && STATE.buffer->attachments.has<CDRMBufferUnimportable>() &&
-        backend->driver != AQ_BACKEND_GPU_DRIVER_EVDI) {
+    if ((COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) && STATE.buffer->attachments.has<CDRMBufferUnimportable>() && !backend->displayOnly) {
         TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Cannot commit a KMS-unimportable buffer."));
         return false;
     }
@@ -2850,17 +2864,18 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
 
         SP<CDRMFB> drmFB;
 
+        if (!blittedFB && backend->shouldBlit() && !backend->rendererState.renderer) {
+            backend->backend->log(AQ_LOG_DEBUG, "drm: No renderer attached to backend when required for blitting, initializing");
+            // a secondary that can't render turns display-only here, and the buffer is imported below
+            if (!backend->initMgpu() || (backend->shouldBlit() && (!backend->rendererState.renderer || !backend->rendererState.allocator))) {
+                backend->backend->log(AQ_LOG_ERROR, "drm: Failed to initialize renderer backend for blitting");
+                return false;
+            }
+        }
+
         if (blittedFB)
             drmFB = std::move(blittedFB);
         else if (backend->shouldBlit()) {
-            if (!backend->rendererState.renderer) {
-                backend->backend->log(AQ_LOG_DEBUG, "drm: No renderer attached to backend when required for blitting, initializing");
-                if (!backend->initMgpu() || !backend->rendererState.renderer || !backend->rendererState.allocator) {
-                    backend->backend->log(AQ_LOG_ERROR, "drm: Failed to initialize renderer backend for blitting");
-                    return false;
-                }
-            }
-
             TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Backend requires blit, blitting"));
 
             auto NEWAQBUF = nextMgpuBuffer(backend->rendererState.allocator);
@@ -2887,14 +2902,14 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
 
             drmFB = CDRMFB::create(NEWAQBUF, backend, nullptr); // will return attachment if present
         } else {
-            const bool EVDI = backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI;
+            const bool DISPLAY_ONLY = backend->displayOnly;
 
             // the primary GPU's modifiers (e.g. NVIDIA's block linear) import fine, but the kernel rejects them at commit time
-            const bool CPU_COPY = EVDI && (backend->cpuCopyFallback || !planeTakesBuffer(connector->crtc->primary, STATE.buffer));
+            const bool CPU_COPY = DISPLAY_ONLY && (backend->cpuCopyFallback || !planeTakesBuffer(connector->crtc->primary, STATE.buffer));
             if (!CPU_COPY)
                 drmFB = CDRMFB::create(STATE.buffer, backend, nullptr); // will return attachment if present
 
-            if (!drmFB && EVDI && backend->dumbAllocator) {
+            if (!drmFB && DISPLAY_ONLY && backend->dumbAllocator) {
                 if (!backend->cpuCopyFallback) {
                     backend->backend->log(AQ_LOG_DEBUG, std::format("drm: primary buffer can't be scanned out on {}, switching to dumb-buffer CPU copy", backend->gpuName));
                     backend->cpuCopyFallback = true;
@@ -2902,7 +2917,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
 
                 SP<CDRMRenderer> primaryRenderer = backend->primary ? backend->primary->rendererState.renderer : nullptr;
                 if (!primaryRenderer) {
-                    backend->backend->log(AQ_LOG_ERROR, "drm: evdi CPU copy requires a primary renderer");
+                    backend->backend->log(AQ_LOG_ERROR, "drm: display-only CPU copy requires a primary renderer");
                     return false;
                 }
 
@@ -2913,7 +2928,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
                 auto blitResult = primaryRenderer->blit(STATE.buffer, NEWAQBUF, nullptr,
                                                         (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) ? STATE.explicitInFence : -1);
                 if (!blitResult.success) {
-                    backend->backend->log(AQ_LOG_ERROR, "drm: evdi: primary blit into dumb buffer failed");
+                    backend->backend->log(AQ_LOG_ERROR, "drm: display-only: primary blit into dumb buffer failed");
                     return false;
                 }
 
@@ -3093,6 +3108,15 @@ bool Aquamarine::CDRMOutput::setCursor(SP<IBuffer> buffer, const Vector2D& hotsp
         SP<CDRMFB> fb;
 
         if (backend->primary) {
+            if (backend->rendererRequired && (!backend->rendererState.renderer || !backend->rendererState.allocator)) {
+                backend->backend->log(AQ_LOG_DEBUG, "drm: No renderer attached to backend when required for cursor blitting, initializing");
+                // a secondary that can't render turns display-only here
+                if (!backend->initMgpu() || (backend->rendererRequired && (!backend->rendererState.renderer || !backend->rendererState.allocator))) {
+                    backend->backend->log(AQ_LOG_ERROR, "drm: Failed to initialize renderer backend for cursor blitting");
+                    return false;
+                }
+            }
+
             if (!backend->rendererRequired) {
                 TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: backend has no renderer, no cursor plane"));
                 setCursorVisible(false);
@@ -3100,14 +3124,6 @@ bool Aquamarine::CDRMOutput::setCursor(SP<IBuffer> buffer, const Vector2D& hotsp
             }
 
             TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Backend requires cursor blit, blitting"));
-
-            if (!backend->rendererState.renderer || !backend->rendererState.allocator) {
-                backend->backend->log(AQ_LOG_DEBUG, "drm: No renderer attached to backend when required for cursor blitting, initializing");
-                if (!backend->initMgpu() || !backend->rendererState.renderer || !backend->rendererState.allocator) {
-                    backend->backend->log(AQ_LOG_ERROR, "drm: Failed to initialize renderer backend for cursor blitting");
-                    return false;
-                }
-            }
 
             // TODO: will this not implode on drm_dumb?!
 
@@ -3310,7 +3326,7 @@ uint32_t Aquamarine::CDRMOutput::commitCapabilities() const {
     if (!backend || !backend->commitThread || !backend->atomic)
         return 0;
 
-    // queued commits only do direct imports, the evdi CPU copy goes through commitState
+    // queued commits only do direct imports, the display-only CPU copy goes through commitState
     if (backend->cpuCopyFallback)
         return 0;
 
@@ -3350,7 +3366,7 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
     if (!STATE.buffer || !STATE.enabled || STATE.drmFormat == DRM_FORMAT_INVALID)
         return {.error = EINVAL};
     if (STATE.buffer->attachments.has<CDRMBufferUnimportable>())
-        return {.error = backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI ? ENOTSUP : EINVAL};
+        return {.error = backend->displayOnly ? ENOTSUP : EINVAL};
     if (STATE.adaptiveSync && !(CAPABILITIES & AQ_OUTPUT_COMMIT_CAPABILITY_VRR))
         return {.error = ENOTSUP};
     if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && !(CAPABILITIES & AQ_OUTPUT_COMMIT_CAPABILITY_TEARING))

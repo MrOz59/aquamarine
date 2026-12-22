@@ -539,6 +539,7 @@ namespace Aquamarine {
         } rendererState;
 
         bool                                                          rendererRequired = true;
+        bool                                                          displayOnly      = false; // no renderer of its own: scan out the primary's buffers, or CPU copy them
         eBackendGPUDriver                                             driver           = AQ_BACKEND_GPU_DRIVER_UNKNOWN;
 
         Hyprutils::Memory::CWeakPointer<CBackend>                     backend;
